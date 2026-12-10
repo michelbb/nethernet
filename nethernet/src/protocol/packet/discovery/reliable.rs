@@ -6,6 +6,11 @@ use crate::protocol::constants::{DISCOVERY_VERSION, ID_MESSAGE_PACKET};
 use byteorder::{LittleEndian, ReadBytesExt, WriteBytesExt};
 use std::io::{Read, Write};
 
+/// Data bytes vanilla declares at most in the message of a reliable packet.
+const MAX_DECLARED_DATA: usize = 1140;
+/// Bytes of a message payload before its data: length, header, recipient and data length.
+const MESSAGE_HEADER: usize = 32;
+
 /// A message that its sender repeats until the recipient answers with an
 /// [`AcknowledgementPacket`] holding the same nonce and sequence. Sent since Bedrock 1.26.70.
 #[derive(Debug, Clone)]
@@ -26,7 +31,15 @@ impl NetherCodec for ReliablePacket {
         writer.write_u64::<LittleEndian>(self.nonce)?;
         writer.write_u64::<LittleEndian>(self.sequence)?;
         let message = Packets::Message(self.message.clone());
-        writer.write_all(&write_payload(&message, self.sender_id, DISCOVERY_VERSION)?)?;
+        let mut payload = write_payload(&message, self.sender_id, DISCOVERY_VERSION)?;
+        // Vanilla declares at most 1140 data bytes here, in the data length and the payload
+        // length, and still sends all of them. A plain message keeps the full data length, which
+        // peers before 1.26.70 read exactly.
+        let declared = self.message.data.len().min(MAX_DECLARED_DATA);
+        payload[..2].copy_from_slice(&((MESSAGE_HEADER + declared) as u16).to_le_bytes());
+        payload[MESSAGE_HEADER - 4..MESSAGE_HEADER]
+            .copy_from_slice(&(declared as u32).to_le_bytes());
+        writer.write_all(&payload)?;
         Ok(())
     }
 

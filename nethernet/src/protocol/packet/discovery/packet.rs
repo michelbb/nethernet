@@ -71,7 +71,7 @@ impl NetherCodec for Header {
 }
 
 /// The decrypted payload: length, header and packet. Like vanilla, the length counts the whole
-/// payload, and a message's length counts its declared data length.
+/// payload.
 pub(super) fn write_payload(packet: &Packets, sender_id: u64, version: u64) -> Result<Vec<u8>> {
     let mut payload = Vec::with_capacity(2 + 18 + 64 + 16);
     payload.extend_from_slice(&[0u8; 2]);
@@ -86,11 +86,8 @@ pub(super) fn write_payload(packet: &Packets, sender_id: u64, version: u64) -> R
     if payload.len() > u16::MAX as usize {
         return Err(ProtocolError::MessageSizeExceeded(payload.len()));
     }
-    let length = match packet {
-        Packets::Message(message) => message.declared_length(),
-        _ => payload.len(),
-    };
-    payload[..2].copy_from_slice(&(length as u16).to_le_bytes());
+    let length = payload.len() as u16;
+    payload[..2].copy_from_slice(&length.to_le_bytes());
     Ok(payload)
 }
 
@@ -245,17 +242,40 @@ mod tests {
     }
 
     #[test]
-    fn a_long_message_declares_at_most_1140_data_bytes_and_still_reads_whole() {
+    fn a_long_plain_message_declares_all_its_data_for_older_peers() {
         let message = MessagePacket::new(7, "x".repeat(2000));
         let payload = write_payload(&Packets::Message(message), 9, 1).unwrap();
-        assert_eq!(u16::from_le_bytes([payload[0], payload[1]]), 32 + 1140);
-        assert_eq!(&payload[28..32], &1140u32.to_le_bytes());
+        assert_eq!(payload.len(), 32 + 2000);
+        assert_eq!(u16::from_le_bytes([payload[0], payload[1]]), 32 + 2000);
+        // Peers before 1.26.70 read exactly this many data bytes and reject trailing bytes.
+        assert_eq!(&payload[28..32], &2000u32.to_le_bytes());
 
         let (Packets::Message(read), header) = parse(&payload).unwrap() else {
             panic!("not a message")
         };
         assert_eq!((header.sender_id, header.version), (9, 1));
         assert_eq!(read.data.len(), 2000);
+    }
+
+    #[test]
+    fn a_long_reliable_message_declares_at_most_1140_data_bytes_and_still_reads_whole() {
+        let reliable = ReliablePacket {
+            recipient_id: 7,
+            nonce: 1,
+            sequence: 1,
+            sender_id: 9,
+            message: MessagePacket::new(7, "x".repeat(2000)),
+        };
+        let payload = write_payload(&Packets::Reliable(reliable), 9, 1).unwrap();
+        let inner = &payload[2 + 18 + 24..];
+        assert_eq!(inner.len(), 32 + 2000);
+        assert_eq!(u16::from_le_bytes([inner[0], inner[1]]), 32 + 1140);
+        assert_eq!(&inner[28..32], &1140u32.to_le_bytes());
+
+        let (Packets::Reliable(read), _) = parse(&payload).unwrap() else {
+            panic!("not a reliable packet")
+        };
+        assert_eq!(read.message.data.len(), 2000);
     }
 
     #[test]
