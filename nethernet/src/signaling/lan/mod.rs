@@ -187,6 +187,7 @@ impl LanSignaler {
 
                 self.output.push_back(LanSignalerOutput::Signal(signal));
             }
+            Packets::Reliable(_) | Packets::Acknowledgement(_) => {}
         }
 
         Ok(())

@@ -8,6 +8,13 @@ pub const MAX_DATAGRAM_SIZE: usize = 65535;
 pub const ID_REQUEST_PACKET: u16 = 0;
 pub const ID_RESPONSE_PACKET: u16 = 1;
 pub const ID_MESSAGE_PACKET: u16 = 2;
+/// A message the sender repeats until the recipient acknowledges it (Bedrock 1.26.70 and later).
+pub const ID_RELIABLE_PACKET: u16 = 3;
+pub const ID_ACKNOWLEDGEMENT_PACKET: u16 = 4;
+
+/// Discovery version written in every header. Peers before 1.26.70 write 0, ignore it when
+/// reading and drop reliable packets.
+pub const DISCOVERY_VERSION: u64 = 1;
 
 /// Payload bytes in one data-channel segment.
 pub const MAX_MESSAGE_SIZE: usize = 10000;
