@@ -6,7 +6,8 @@ pub mod output;
 
 use crate::protocol::codec::NetherCodec;
 use crate::protocol::packet::discovery::{
-    MessagePacket, Packets, RequestPacket, ResponsePacket, ServerData, decode, encode,
+    AcknowledgementPacket, MessagePacket, Packets, ReliablePacket, RequestPacket, ResponsePacket,
+    ServerData, encode, open, parse,
 };
 use crate::protocol::{Signal, SignalType};
 use crate::sans::Sans;
@@ -15,16 +16,42 @@ use error::LanSignalerError;
 use input::LanSignalerInput;
 use output::LanSignalerOutput;
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Display;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::time::{Duration, Instant};
 
 const PING: &str = "Ping";
+
+/// Tracing target of the warning for a NetherNet discovery datagram that this crate cannot read,
+/// such as an unknown packet id or a malformed signal. Its fields are `addr` and `reason`.
+pub const UNREADABLE_TARGET: &str = "nethernet::lan::unreadable";
+
+/// Waits before each repeat of an unacknowledged reliable packet, as vanilla does; 8 sends in all.
+const RESEND_DELAYS: [Duration; 7] = [
+    Duration::from_millis(100),
+    Duration::from_millis(200),
+    Duration::from_millis(400),
+    Duration::from_millis(500),
+    Duration::from_millis(500),
+    Duration::from_millis(500),
+    Duration::from_millis(500),
+];
+
+/// How long a received reliable packet is remembered to recognize its repeats; well above the
+/// sum of [`RESEND_DELAYS`].
+const RECEIVED_LIFETIME: Duration = Duration::from_secs(15);
+
+/// Most received reliable packets remembered at once; the oldest is forgotten for a new one.
+const MAX_RECEIVED: usize = 1024;
 
 /// Sans-io LAN signaler that answers discovery requests, tracks peer addresses and retransmits signals.
 ///
 /// Discovery packets are unauthenticated (the key is public), so a network id
 /// stays pinned to the address it was last heard from until that address goes
 /// quiet for `address_timeout`. A host that claims an id first still wins it.
+///
+/// A peer that writes a non-zero discovery version (Bedrock 1.26.70 and later) gets its signals in
+/// reliable packets, which it acknowledges; an older peer gets plain messages.
 pub struct LanSignaler {
     network_id: u64,
     config: LanSignalerConfig,
@@ -33,6 +60,13 @@ pub struct LanSignaler {
     discovered: HashMap<u64, ServerData>,
     pending: Vec<PendingSignal>,
     server_data: Option<ServerData>,
+
+    /// The nonce of every reliable packet this signaler sends, and the last sequence used.
+    nonce: u64,
+    sequence: u64,
+    unacknowledged: Vec<ReliableSend>,
+    /// First arrival of each reliable packet by sender, nonce and sequence.
+    received: HashMap<(u64, u64, u64), Instant>,
 
     last_broadcast: Option<Instant>,
     last_cleanup: Option<Instant>,
@@ -44,6 +78,8 @@ pub struct LanSignaler {
 struct AddressEntry {
     addr: SocketAddr,
     last_seen: Instant,
+    /// Discovery version in the peer's last packet.
+    version: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -51,6 +87,16 @@ struct PendingSignal {
     signal: Signal,
     target: u64,
     attempts: u32,
+    next_send: Instant,
+}
+
+#[derive(Debug, Clone)]
+struct ReliableSend {
+    target: u64,
+    sequence: u64,
+    datagram: Box<[u8]>,
+    addr: SocketAddr,
+    repeats: usize,
     next_send: Instant,
 }
 
@@ -83,6 +129,10 @@ impl LanSignaler {
             discovered: HashMap::new(),
             pending: Vec::new(),
             server_data: None,
+            nonce: rand::random(),
+            sequence: 0,
+            unacknowledged: Vec::new(),
+            received: HashMap::new(),
             last_broadcast: None,
             last_cleanup: None,
             output: VecDeque::new(),
@@ -111,17 +161,22 @@ impl LanSignaler {
         self.pending.len()
     }
 
+    /// Reliable packets sent and not yet acknowledged or given up on.
+    pub fn unacknowledged_signals(&self) -> usize {
+        self.unacknowledged.len()
+    }
+
     fn handle_datagram(
         &mut self,
         buf: &[u8],
         addr: SocketAddr,
         now: Instant,
     ) -> Result<(), LanSignalerError> {
-        let (packet, sender) = match decode(buf) {
-            Ok(decoded) => decoded,
+        let payload = match open(buf) {
+            Ok(payload) => payload,
             Err(e) => {
                 tracing::trace!(
-                    "ignoring unrecognized packet from {}: {} ({})",
+                    "ignoring non-discovery datagram from {}: {} ({})",
                     addr,
                     e,
                     hex::encode(buf)
@@ -129,6 +184,14 @@ impl LanSignaler {
                 return Ok(());
             }
         };
+        let (packet, header) = match parse(&payload) {
+            Ok(decoded) => decoded,
+            Err(e) => {
+                unreadable(addr, &e);
+                return Ok(());
+            }
+        };
+        let sender = header.sender_id;
 
         if sender == self.network_id {
             return Ok(());
@@ -152,6 +215,7 @@ impl LanSignaler {
             AddressEntry {
                 addr,
                 last_seen: now,
+                version: header.version,
             },
         );
 
@@ -168,29 +232,100 @@ impl LanSignaler {
                         .push_back(LanSignalerOutput::ServerDiscovered(sender, Box::new(data)));
                 }
             }
-            Packets::Message(message) => {
-                if message.data.is_empty()
-                    || message.data == PING
-                    || message.recipient_id != self.network_id
-                {
-                    return Ok(());
-                }
-
-                let Ok(signal) = Signal::from_string(&message.data, sender.to_string()) else {
-                    tracing::debug!("ignoring malformed signal from {}", sender);
-                    return Ok(());
-                };
-
-                self.pending.retain(|pending| {
-                    pending.target != sender || pending.signal.connection_id != signal.connection_id
-                });
-
-                self.output.push_back(LanSignalerOutput::Signal(signal));
+            Packets::Message(message) => self.handle_message(message, sender, addr),
+            Packets::Reliable(reliable) => {
+                self.handle_reliable(reliable, header.version, sender, addr, now)?
             }
-            Packets::Reliable(_) | Packets::Acknowledgement(_) => {}
+            Packets::Acknowledgement(ack) => {
+                if ack.recipient_id == self.network_id && ack.nonce == self.nonce {
+                    self.unacknowledged
+                        .retain(|send| send.target != sender || send.sequence != ack.sequence);
+                }
+            }
         }
 
         Ok(())
+    }
+
+    fn handle_message(&mut self, message: MessagePacket, sender: u64, addr: SocketAddr) {
+        if message.data.is_empty()
+            || message.data == PING
+            || message.recipient_id != self.network_id
+        {
+            return;
+        }
+
+        let signal = match Signal::from_string(&message.data, sender.to_string()) {
+            Ok(signal) => signal,
+            Err(e) => {
+                unreadable(addr, &format_args!("malformed signal: {e}"));
+                return;
+            }
+        };
+
+        self.pending.retain(|pending| {
+            pending.target != sender || pending.signal.connection_id != signal.connection_id
+        });
+
+        self.output.push_back(LanSignalerOutput::Signal(signal));
+    }
+
+    /// Acknowledges every reliable packet addressed here, repeats included, and handles its
+    /// message only the first time.
+    fn handle_reliable(
+        &mut self,
+        reliable: ReliablePacket,
+        version: u64,
+        sender: u64,
+        addr: SocketAddr,
+        now: Instant,
+    ) -> Result<(), LanSignalerError> {
+        if reliable.recipient_id != self.network_id {
+            return Ok(());
+        }
+        if version == 0 || reliable.sequence == 0 || reliable.sender_id != sender {
+            unreadable(
+                addr,
+                &format_args!(
+                    "invalid reliable packet: version {version}, sequence {}, inner sender {}",
+                    reliable.sequence, reliable.sender_id
+                ),
+            );
+            return Ok(());
+        }
+
+        let ack = AcknowledgementPacket {
+            recipient_id: sender,
+            nonce: reliable.nonce,
+            sequence: reliable.sequence,
+        };
+        let buf = encode(&Packets::Acknowledgement(ack), self.network_id)?;
+        self.output
+            .push_back(LanSignalerOutput::Datagram(buf.into(), addr));
+
+        if self.first_receipt((sender, reliable.nonce, reliable.sequence), now) {
+            self.handle_message(reliable.message, sender, addr);
+        }
+        Ok(())
+    }
+
+    fn first_receipt(&mut self, key: (u64, u64, u64), now: Instant) -> bool {
+        self.received
+            .retain(|_, at| now.saturating_duration_since(*at) <= RECEIVED_LIFETIME);
+        if self.received.contains_key(&key) {
+            return false;
+        }
+        if self.received.len() >= MAX_RECEIVED
+            && let Some(oldest) = self
+                .received
+                .iter()
+                .min_by_key(|(_, at)| **at)
+                .map(|(key, _)| *key)
+        {
+            self.received.remove(&oldest);
+        }
+        self.received.insert(key, now);
+        true
     }
 
     fn answer_request(&mut self, addr: SocketAddr) -> Result<(), LanSignalerError> {
@@ -215,9 +350,10 @@ impl LanSignaler {
             .parse::<u64>()
             .map_err(|_| LanSignalerError::InvalidNetworkId(signal.network_id.clone()))?;
 
-        self.send_signal(&signal, target)?;
+        let reliable = self.send_signal(&signal, target, now)?;
 
-        if self.config.signal_retries > 0 {
+        // A reliable packet repeats itself until it is acknowledged.
+        if !reliable && self.config.signal_retries > 0 {
             let next_send = now + retry_interval(&self.config, &signal);
             self.pending.push(PendingSignal {
                 signal,
@@ -227,26 +363,58 @@ impl LanSignaler {
             });
         }
 
+        // The first repeat is due before the driver's next update.
+        let wait = self.next_timer(now);
+        self.output.push_back(LanSignalerOutput::Wait(wait));
+
         Ok(())
     }
 
-    fn send_signal(&mut self, signal: &Signal, target: u64) -> Result<(), LanSignalerError> {
-        let addr = self
+    /// Sends the signal and reports whether it went in a reliable packet.
+    fn send_signal(
+        &mut self,
+        signal: &Signal,
+        target: u64,
+        now: Instant,
+    ) -> Result<bool, LanSignalerError> {
+        let entry = *self
             .addresses
             .get(&target)
-            .map(|entry| entry.addr)
             .ok_or(LanSignalerError::UnknownNetwork(target))?;
 
         let message = MessagePacket::new(target, signal.to_string());
-        let buf = encode(&Packets::Message(message), self.network_id)?;
-        self.output
-            .push_back(LanSignalerOutput::Datagram(buf.into(), addr));
+        if entry.version == 0 {
+            let buf = encode(&Packets::Message(message), self.network_id)?;
+            self.output
+                .push_back(LanSignalerOutput::Datagram(buf.into(), entry.addr));
+            return Ok(false);
+        }
 
-        Ok(())
+        self.sequence += 1;
+        let reliable = ReliablePacket {
+            recipient_id: target,
+            nonce: self.nonce,
+            sequence: self.sequence,
+            sender_id: self.network_id,
+            message,
+        };
+        let datagram: Box<[u8]> = encode(&Packets::Reliable(reliable), self.network_id)?.into();
+        self.output
+            .push_back(LanSignalerOutput::Datagram(datagram.clone(), entry.addr));
+        self.unacknowledged.push(ReliableSend {
+            target,
+            sequence: self.sequence,
+            datagram,
+            addr: entry.addr,
+            repeats: 0,
+            next_send: now + RESEND_DELAYS[0],
+        });
+        Ok(true)
     }
 
     fn handle_update(&mut self, now: Instant) -> Result<(), LanSignalerError> {
         self.retransmit(now)?;
+        self.repeat_unacknowledged(now);
         self.broadcast(now)?;
         self.expire(now);
 
@@ -276,13 +444,35 @@ impl LanSignaler {
         });
 
         for (signal, target) in due {
-            if self.send_signal(&signal, target).is_err() {
+            // A peer that now writes a version gets a reliable packet, which repeats itself.
+            if !matches!(self.send_signal(&signal, target, now), Ok(false)) {
                 self.pending
                     .retain(|pending| pending.target != target || pending.signal != signal);
             }
         }
 
         Ok(())
+    }
+
+    fn repeat_unacknowledged(&mut self, now: Instant) {
+        let output = &mut self.output;
+        self.unacknowledged.retain_mut(|send| {
+            if send.next_send > now {
+                return true;
+            }
+            output.push_back(LanSignalerOutput::Datagram(
+                send.datagram.clone(),
+                send.addr,
+            ));
+            send.repeats += 1;
+            match RESEND_DELAYS.get(send.repeats) {
+                Some(delay) => {
+                    send.next_send = now + *delay;
+                    true
+                }
+                None => false,
+            }
+        });
     }
 
     fn broadcast(&mut self, now: Instant) -> Result<(), LanSignalerError> {
@@ -338,9 +528,18 @@ impl LanSignaler {
         for pending in &self.pending {
             wait = wait.min(pending.next_send.saturating_duration_since(now));
         }
+        for send in &self.unacknowledged {
+            wait = wait.min(send.next_send.saturating_duration_since(now));
+        }
 
         wait
     }
+}
+
+/// A datagram that passed the discovery checksum, so a NetherNet peer sent it, but that this
+/// crate cannot read.
+fn unreadable(addr: SocketAddr, reason: &dyn Display) {
+    tracing::warn!(target: UNREADABLE_TARGET, %addr, %reason, "unreadable discovery datagram");
 }
 
 fn retry_interval(config: &LanSignalerConfig, signal: &Signal) -> Duration {
@@ -354,6 +553,10 @@ fn retry_interval(config: &LanSignalerConfig, signal: &Signal) -> Duration {
 mod tests {
     use super::*;
     use crate::protocol::SignalType;
+    use crate::protocol::constants::{
+        ID_ACKNOWLEDGEMENT_PACKET, ID_MESSAGE_PACKET, ID_RELIABLE_PACKET,
+    };
+    use crate::protocol::packet::discovery::encode_versioned;
 
     const CLIENT: u64 = 1;
     const SERVER: u64 = 2;
@@ -375,6 +578,24 @@ mod tests {
             ))))
             .unwrap();
         signaler
+    }
+
+    fn old_peer_request(network_id: u64) -> Vec<u8> {
+        encode_versioned(&Packets::Request(RequestPacket), network_id, 0).unwrap()
+    }
+
+    fn signals(signaler: &mut LanSignaler) -> Vec<Signal> {
+        let mut out = Vec::new();
+        while let Some(output) = signaler.poll() {
+            if let LanSignalerOutput::Signal(signal) = output {
+                out.push(signal);
+            }
+        }
+        out
+    }
+
+    fn packet_id(datagram: &[u8]) -> u16 {
+        parse(&open(datagram).unwrap()).unwrap().1.packet_id
     }
 
     fn datagrams(signaler: &mut LanSignaler) -> Vec<(Box<[u8]>, SocketAddr)> {
@@ -463,9 +684,7 @@ mod tests {
             ))
             .unwrap();
 
-        let LanSignalerOutput::Signal(signal) = server.poll().expect("a signal") else {
-            panic!("expected a signal");
-        };
+        let signal = signals(&mut server).pop().expect("a signal");
         assert_eq!(signal.signal_type, SignalType::Offer);
         assert_eq!(signal.connection_id, 42);
         assert_eq!(signal.network_id, CLIENT.to_string());
@@ -495,7 +714,7 @@ mod tests {
         };
         let mut client = client(config);
 
-        let request = encode(&Packets::Request(RequestPacket), SERVER).unwrap();
+        let request = old_peer_request(SERVER);
         client
             .handle(LanSignalerInput::Datagram(request.into(), addr(7551), now))
             .unwrap();
@@ -524,7 +743,7 @@ mod tests {
 
     fn client_knowing_the_server(now: Instant) -> LanSignaler {
         let mut client = client(LanSignalerConfig::default());
-        let request = encode(&Packets::Request(RequestPacket), SERVER).unwrap();
+        let request = old_peer_request(SERVER);
         client
             .handle(LanSignalerInput::Datagram(request.into(), addr(7551), now))
             .unwrap();
@@ -619,7 +838,7 @@ mod tests {
         };
         let mut client = client(config);
 
-        let request = encode(&Packets::Request(RequestPacket), SERVER).unwrap();
+        let request = old_peer_request(SERVER);
         client
             .handle(LanSignalerInput::Datagram(request.into(), addr(7551), now))
             .unwrap();
@@ -740,5 +959,262 @@ mod tests {
 
         assert_eq!(client.discovered().len(), 2);
         assert!(!client.discovered().contains_key(&12));
+    }
+
+    /// One datagram a Nintendo Switch on Bedrock 26.70 sent to a bridge with this network id
+    /// (capture of 2026-12-10, issue michelbb/BlockBridge#34).
+    const SWITCH_CONNECTREQUEST: &str =
+        include_str!("../../protocol/packet/discovery/testdata/switch-26.70-connectrequest.hex");
+    const SWITCH: u64 = 7397187927656746124;
+    const BRIDGE: u64 = 645812468528723096;
+
+    fn acknowledgement(datagram: &[u8]) -> (AcknowledgementPacket, u64) {
+        let (Packets::Acknowledgement(ack), header) = parse(&open(datagram).unwrap()).unwrap()
+        else {
+            panic!("not an acknowledgement")
+        };
+        (ack, header.sender_id)
+    }
+
+    #[test]
+    fn a_captured_26_70_connectrequest_is_acknowledged_and_reported_once() {
+        let now = Instant::now();
+        let mut bridge = LanSignaler::new(BRIDGE, LanSignalerConfig::default());
+        let datagram: Box<[u8]> = hex::decode(SWITCH_CONNECTREQUEST.trim()).unwrap().into();
+        let switch = SocketAddr::from(([192, 168, 178, 29], 7551));
+
+        for repeat in 0..2 {
+            bridge
+                .handle(LanSignalerInput::Datagram(datagram.clone(), switch, now))
+                .unwrap();
+            let mut outputs = Vec::new();
+            while let Some(output) = bridge.poll() {
+                outputs.push(output);
+            }
+
+            let LanSignalerOutput::Datagram(ack, to) = &outputs[0] else {
+                panic!("expected an acknowledgement first: {outputs:?}")
+            };
+            assert_eq!(*to, switch);
+            assert_eq!(
+                acknowledgement(ack),
+                (
+                    AcknowledgementPacket {
+                        recipient_id: SWITCH,
+                        nonce: 556484815128405843,
+                        sequence: 6
+                    },
+                    BRIDGE
+                )
+            );
+            if repeat == 0 {
+                let [_, LanSignalerOutput::Signal(signal)] = outputs.as_slice() else {
+                    panic!("expected the signal: {outputs:?}")
+                };
+                assert_eq!(signal.signal_type, SignalType::Offer);
+                assert_eq!(signal.connection_id, 1267263529540824164);
+                assert_eq!(signal.network_id, SWITCH.to_string());
+            } else {
+                assert_eq!(
+                    outputs.len(),
+                    1,
+                    "a repeat is only acknowledged: {outputs:?}"
+                );
+            }
+        }
+    }
+
+    fn server_knowing_a_new_client(now: Instant) -> LanSignaler {
+        let mut server = server();
+        let request = encode(&Packets::Request(RequestPacket), CLIENT).unwrap();
+        server
+            .handle(LanSignalerInput::Datagram(request.into(), addr(40000), now))
+            .unwrap();
+        let _ = datagrams(&mut server);
+        server
+    }
+
+    fn answer() -> Signal {
+        Signal::answer(42, "sdp".to_string(), CLIENT.to_string())
+    }
+
+    #[test]
+    fn a_new_peer_gets_a_reliable_signal_repeated_at_vanilla_intervals() {
+        let now = Instant::now();
+        let mut server = server_knowing_a_new_client(now);
+
+        server
+            .handle(LanSignalerInput::Signal(answer(), now))
+            .unwrap();
+        let mut sent = Vec::new();
+        let mut wait = None;
+        while let Some(output) = server.poll() {
+            match output {
+                LanSignalerOutput::Datagram(buf, to) => sent.push((buf, to)),
+                LanSignalerOutput::Wait(duration) => wait = Some(duration),
+                other => panic!("unexpected {other:?}"),
+            }
+        }
+        assert_eq!(sent.len(), 1);
+        assert_eq!(packet_id(&sent[0].0), ID_RELIABLE_PACKET);
+        assert_eq!(server.pending_signals(), 0);
+        assert_eq!(
+            wait,
+            Some(Duration::from_millis(100)),
+            "the driver must wake for the first repeat"
+        );
+
+        let mut at = now;
+        for delay in [100, 200, 400, 500, 500, 500, 500] {
+            at += Duration::from_millis(delay);
+            assert_eq!(
+                resent_by(&mut server, at - Duration::from_millis(1)),
+                0,
+                "{delay}"
+            );
+            let repeat = {
+                server.handle(LanSignalerInput::Update(at)).unwrap();
+                datagrams(&mut server)
+            };
+            assert_eq!(repeat.len(), 1, "{delay}");
+            assert_eq!(repeat[0].0, sent[0].0);
+        }
+        assert_eq!(server.unacknowledged_signals(), 0);
+        assert_eq!(resent_by(&mut server, at + Duration::from_secs(5)), 0);
+    }
+
+    #[test]
+    fn an_acknowledgement_stops_the_repeats() {
+        let now = Instant::now();
+        let mut server = server_knowing_a_new_client(now);
+        let mut client = client(LanSignalerConfig::default());
+        let request = encode(&Packets::Request(RequestPacket), SERVER).unwrap();
+        client
+            .handle(LanSignalerInput::Datagram(request.into(), addr(7551), now))
+            .unwrap();
+        let _ = datagrams(&mut client);
+
+        server
+            .handle(LanSignalerInput::Signal(answer(), now))
+            .unwrap();
+        let sent = datagrams(&mut server);
+        client
+            .handle(LanSignalerInput::Datagram(
+                sent[0].0.clone(),
+                addr(7551),
+                now,
+            ))
+            .unwrap();
+        let ack = datagrams(&mut client);
+        assert_eq!(packet_id(&ack[0].0), ID_ACKNOWLEDGEMENT_PACKET);
+
+        server
+            .handle(LanSignalerInput::Datagram(
+                ack[0].0.clone(),
+                addr(40000),
+                now,
+            ))
+            .unwrap();
+        assert_eq!(server.unacknowledged_signals(), 0);
+        assert_eq!(resent_by(&mut server, now + Duration::from_secs(1)), 0);
+    }
+
+    #[test]
+    fn an_acknowledgement_for_another_nonce_does_not_stop_the_repeats() {
+        let now = Instant::now();
+        let mut server = server_knowing_a_new_client(now);
+        server
+            .handle(LanSignalerInput::Signal(answer(), now))
+            .unwrap();
+        let _ = datagrams(&mut server);
+
+        let ack = AcknowledgementPacket {
+            recipient_id: SERVER,
+            nonce: server.nonce.wrapping_add(1),
+            sequence: 1,
+        };
+        let buf = encode(&Packets::Acknowledgement(ack), CLIENT).unwrap();
+        server
+            .handle(LanSignalerInput::Datagram(buf.into(), addr(40000), now))
+            .unwrap();
+        assert_eq!(server.unacknowledged_signals(), 1);
+    }
+
+    #[test]
+    fn an_old_peer_gets_a_plain_message() {
+        let now = Instant::now();
+        let mut server = server();
+        server
+            .handle(LanSignalerInput::Datagram(
+                old_peer_request(CLIENT).into(),
+                addr(40000),
+                now,
+            ))
+            .unwrap();
+        let _ = datagrams(&mut server);
+
+        server
+            .handle(LanSignalerInput::Signal(answer(), now))
+            .unwrap();
+        let sent = datagrams(&mut server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(packet_id(&sent[0].0), ID_MESSAGE_PACKET);
+        assert_eq!(server.unacknowledged_signals(), 0);
+        assert_eq!(server.pending_signals(), 1);
+    }
+
+    #[test]
+    fn a_retry_to_a_peer_that_now_writes_a_version_goes_reliable_once() {
+        let now = Instant::now();
+        let mut server = server();
+        server
+            .handle(LanSignalerInput::Datagram(
+                old_peer_request(CLIENT).into(),
+                addr(40000),
+                now,
+            ))
+            .unwrap();
+        server
+            .handle(LanSignalerInput::Signal(answer(), now))
+            .unwrap();
+        let _ = datagrams(&mut server);
+        assert_eq!(server.pending_signals(), 1);
+
+        let request = encode(&Packets::Request(RequestPacket), CLIENT).unwrap();
+        server
+            .handle(LanSignalerInput::Datagram(request.into(), addr(40000), now))
+            .unwrap();
+        let _ = datagrams(&mut server);
+
+        let retry = now + LanSignalerConfig::default().signal_retry_interval;
+        server.handle(LanSignalerInput::Update(retry)).unwrap();
+        let sent = datagrams(&mut server);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(packet_id(&sent[0].0), ID_RELIABLE_PACKET);
+        assert_eq!(server.pending_signals(), 0);
+        assert_eq!(server.unacknowledged_signals(), 1);
+    }
+
+    #[test]
+    fn a_reliable_packet_without_version_or_sequence_is_not_acknowledged() {
+        let now = Instant::now();
+        for (version, sequence) in [(0, 1), (1, 0)] {
+            let mut server = server();
+            let reliable = ReliablePacket {
+                recipient_id: SERVER,
+                nonce: 5,
+                sequence,
+                sender_id: CLIENT,
+                message: MessagePacket::new(SERVER, answer().to_string()),
+            };
+            let buf = encode_versioned(&Packets::Reliable(reliable), CLIENT, version).unwrap();
+            server
+                .handle(LanSignalerInput::Datagram(buf.into(), addr(40000), now))
+                .unwrap();
+            assert!(
+                server.poll().is_none(),
+                "version {version}, sequence {sequence}"
+            );
+        }
     }
 }

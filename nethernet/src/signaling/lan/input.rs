@@ -8,7 +8,9 @@ use std::time::Instant;
 pub enum LanSignalerInput {
     Datagram(Box<[u8]>, SocketAddr, Instant),
 
-    /// Sends a signal whose `network_id` is the target's id in decimal; it repeats until the target replies on that connection.
+    /// Sends a signal whose `network_id` is the target's id in decimal. To a peer that writes a
+    /// discovery version it goes in a reliable packet that repeats until acknowledged; to an older
+    /// peer it repeats until the target replies on that connection.
     Signal(Signal, Instant),
 
     SetServerData(Box<ServerData>),
