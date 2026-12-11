@@ -91,11 +91,18 @@ pub(super) fn write_payload(packet: &Packets, sender_id: u64, version: u64) -> R
     Ok(payload)
 }
 
-/// Reads the length and header of a decrypted payload; the length is not checked, as vanilla
-/// reads past it.
+/// Reads the length and header of a decrypted payload. Rejects payloads shorter than their
+/// declared length, while still reading past it like vanilla.
 pub(super) fn read_payload(payload: &[u8]) -> Result<(Header, Cursor<&[u8]>)> {
     let mut cursor = Cursor::new(payload);
-    let _length = cursor.read_u16::<LittleEndian>()?;
+    let declared = cursor.read_u16::<LittleEndian>()? as usize;
+    if payload.len() < declared {
+        return Err(ProtocolError::Other(format!(
+            "payload length {} is less than declared {}",
+            payload.len(),
+            declared
+        )));
+    }
     let header = Header::deserialize(&mut cursor)?;
     Ok((header, cursor))
 }
@@ -319,5 +326,46 @@ mod tests {
         payload[2] = 9;
         let error = parse(&payload).err().expect("accepted").to_string();
         assert_eq!(error, "unknown packet ID: 9");
+    }
+
+    #[test]
+    fn a_payload_shorter_than_declared_is_rejected() {
+        let message = MessagePacket::new(1, "Ping".into());
+        let payload = write_payload(&Packets::Message(message), 2, 1).unwrap();
+        let error = parse(&payload[..payload.len() - 1])
+            .err()
+            .expect("accepted")
+            .to_string();
+        assert!(error.contains("is less than declared"), "{error}");
+    }
+
+    #[test]
+    fn an_encapsulated_payload_shorter_than_declared_is_rejected() {
+        let reliable = ReliablePacket {
+            recipient_id: 1,
+            nonce: 2,
+            sequence: 3,
+            sender_id: 4,
+            message: MessagePacket::new(1, "Ping".into()),
+        };
+        let mut payload = write_payload(&Packets::Reliable(reliable), 4, 1).unwrap();
+        payload.pop();
+        let truncated_len = payload.len() as u16;
+        payload[..2].copy_from_slice(&truncated_len.to_le_bytes());
+        let error = parse(&payload).err().expect("accepted").to_string();
+        assert!(error.contains("is less than declared"), "{error}");
+    }
+
+    #[test]
+    fn a_payload_longer_than_declared_is_accepted() {
+        let message = MessagePacket::new(1, "Ping".into());
+        let mut payload = write_payload(&Packets::Message(message), 2, 0).unwrap();
+        let legacy_len = (payload.len() - 2) as u16;
+        payload[..2].copy_from_slice(&legacy_len.to_le_bytes());
+        let (Packets::Message(read), header) = parse(&payload).unwrap() else {
+            panic!("not a message")
+        };
+        assert_eq!(header.version, 0);
+        assert_eq!(read.data, "Ping");
     }
 }
